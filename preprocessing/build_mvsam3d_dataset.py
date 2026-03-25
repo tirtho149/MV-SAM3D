@@ -18,10 +18,11 @@ import sys
 import argparse
 import subprocess
 from pathlib import Path
-from typing import List, Dict
+from typing import List, Dict, Optional
 from loguru import logger
 
 # 导入本地模块
+from afm_adapter import run_afm_adapter
 from data_organizer import organize_images
 from sam3_segmenter import SAM3MultiObjectSegmenter
 
@@ -79,6 +80,11 @@ def process_scene(
     prompts: Dict[str, str] = None,
     run_da3_flag: bool = False,
     sam3_checkpoint: Path = None,
+    sam3_confidence_threshold: float = 0.05,
+    run_afm_stage0: bool = True,
+    afm_controlnet_checkpoint: Optional[Path] = None,
+    afm_alignment_checkpoint: Optional[Path] = None,
+    afm_device: Optional[str] = None,
 ) -> Dict:
     """
     处理单个场景
@@ -89,6 +95,11 @@ def process_scene(
         prompts: 物体名称到prompt的映射（可选，默认用物体名称作为prompt）
         run_da3_flag: 是否运行 DA3
         sam3_checkpoint: SAM3 checkpoint 路径
+        sam3_confidence_threshold: SAM3 置信度阈值（蛋白默认更低）
+        run_afm_stage0: 是否运行 Stage 0 AFM 适配
+        afm_controlnet_checkpoint: 冻结 ProFusion ControlNet adapter checkpoint
+        afm_alignment_checkpoint: 可训练 alignment layer checkpoint
+        afm_device: Stage 0 推理设备（cuda/cpu）
     
     Returns:
         Dict with processing result
@@ -103,9 +114,26 @@ def process_scene(
         'success': False,
         'steps': {},
     }
+
+    # Stage 0: AFM adapter + alignment
+    if run_afm_stage0:
+        logger.info("\n[Stage 0] AFM adapter alignment...")
+        afm_result = run_afm_adapter(
+            scene_dir=scene_dir,
+            controlnet_checkpoint=afm_controlnet_checkpoint,
+            alignment_checkpoint=afm_alignment_checkpoint,
+            device=afm_device,
+        )
+        result['steps']['afm_adapter'] = afm_result
+        if not afm_result.get('success', False):
+            logger.error("  Failed in Stage 0 AFM adapter")
+            return result
+    else:
+        logger.info("\n[Stage 0] AFM adapter skipped (--disable_afm_stage0)")
+        result['steps']['afm_adapter'] = {'success': None, 'skipped': True}
     
     # Step 1: 数据组织
-    logger.info("\n[Step 1/3] Organizing images...")
+    logger.info("\n[Stage 1] Organizing images...")
     org_result = organize_images(scene_dir)
     result['steps']['organize'] = org_result
     
@@ -116,12 +144,12 @@ def process_scene(
     images_dir = scene_dir / "images"
     
     # Step 2: SAM3 分割
-    logger.info("\n[Step 2/3] SAM3 segmentation...")
+    logger.info("\n[Stage 2] SAM3 segmentation...")
     
     # 初始化 SAM3
     segmenter = SAM3MultiObjectSegmenter(
         checkpoint_path=sam3_checkpoint,
-        confidence_threshold=0.1
+        confidence_threshold=sam3_confidence_threshold
     )
     
     # 对每个物体进行分割
@@ -131,7 +159,7 @@ def process_scene(
         if prompts and obj_name in prompts:
             prompt = prompts[obj_name]
         else:
-            prompt = obj_name
+            prompt = obj_name if "protein" in obj_name.lower() else f"protein {obj_name}"
         
         # 分割
         seg_result = segmenter.segment_object_multiview(
@@ -151,11 +179,11 @@ def process_scene(
     
     # Step 3: DA3 处理
     if run_da3_flag:
-        logger.info("\n[Step 3/3] DA3 processing...")
+        logger.info("\n[Stage 3] DA3 processing...")
         da3_success = run_da3(scene_dir)
         result['steps']['da3'] = {'success': da3_success}
     else:
-        logger.info("\n[Step 3/3] DA3 processing skipped (use --run_da3 to enable)")
+        logger.info("\n[Stage 3] DA3 processing skipped (use --run_da3 to enable)")
         result['steps']['da3'] = {'success': None, 'skipped': True}
     
     # 最终结果
@@ -192,6 +220,18 @@ def main():
     # SAM3
     parser.add_argument("--sam3_checkpoint", type=str, default=None, 
                         help="SAM3 checkpoint path (default: /mnt/workspace/users/lbc/sam3/checkpoints/sam3.pt)")
+    parser.add_argument("--sam3_confidence_threshold", type=float, default=0.05,
+                        help="SAM3 confidence threshold (protein scenes usually need lower values)")
+
+    # AFM Stage 0
+    parser.add_argument("--disable_afm_stage0", action="store_true",
+                        help="Disable AFM adapter stage before image organization")
+    parser.add_argument("--afm_controlnet_checkpoint", type=str, default=None,
+                        help="Frozen ProFusion ControlNet adapter checkpoint for Stage 0")
+    parser.add_argument("--afm_alignment_checkpoint", type=str, default=None,
+                        help="Alignment layer checkpoint for Stage 0")
+    parser.add_argument("--afm_device", type=str, default=None,
+                        help="Stage 0 device, e.g. 'cuda' or 'cpu'")
     
     args = parser.parse_args()
     
@@ -228,6 +268,11 @@ def main():
                 objects=objects,
                 run_da3_flag=args.run_da3,
                 sam3_checkpoint=Path(args.sam3_checkpoint) if args.sam3_checkpoint else None,
+                sam3_confidence_threshold=args.sam3_confidence_threshold,
+                run_afm_stage0=not args.disable_afm_stage0,
+                afm_controlnet_checkpoint=Path(args.afm_controlnet_checkpoint) if args.afm_controlnet_checkpoint else None,
+                afm_alignment_checkpoint=Path(args.afm_alignment_checkpoint) if args.afm_alignment_checkpoint else None,
+                afm_device=args.afm_device,
             )
             results.append(result)
         
@@ -262,6 +307,11 @@ def main():
             objects=objects,
             run_da3_flag=args.run_da3,
             sam3_checkpoint=Path(args.sam3_checkpoint) if args.sam3_checkpoint else None,
+            sam3_confidence_threshold=args.sam3_confidence_threshold,
+            run_afm_stage0=not args.disable_afm_stage0,
+            afm_controlnet_checkpoint=Path(args.afm_controlnet_checkpoint) if args.afm_controlnet_checkpoint else None,
+            afm_alignment_checkpoint=Path(args.afm_alignment_checkpoint) if args.afm_alignment_checkpoint else None,
+            afm_device=args.afm_device,
         )
         
         if not result['success']:
