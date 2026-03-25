@@ -44,6 +44,17 @@ class SAM3MultiObjectSegmenter:
         )
         self.processor = Sam3Processor(model, confidence_threshold=confidence_threshold)
         logger.success("✓ SAM3 model loaded")
+
+    @staticmethod
+    def default_prompt(object_name: str, protein_mode: bool = False, protein_name: str = None) -> str:
+        """
+        Build a text prompt for SAM3.
+
+        In protein mode, default to generic 'protein' unless a specific name is provided.
+        """
+        if protein_mode:
+            return protein_name if protein_name else "protein"
+        return object_name
     
     def segment_object_multiview(
         self,
